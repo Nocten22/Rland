@@ -31,9 +31,35 @@ impl Default for MediaState {
 }
 
 #[cfg(target_os = "macos")]
+fn running_process_names() -> String {
+    use std::process::Command;
+    Command::new("ps")
+        .args(["-A", "-o", "comm="])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn is_app_running(procs: &str, binary_suffix: &str) -> bool {
+    procs.lines().any(|line| line.trim().ends_with(binary_suffix))
+}
+
+#[cfg(target_os = "macos")]
 fn extract_youtube_video_id(url: &str) -> Option<String> {
     if let Some(idx) = url.find("v=") {
         let rest = &url[idx + 2..];
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if id.len() >= 8 {
+            return Some(id);
+        }
+    }
+    if let Some(idx) = url.find("/shorts/") {
+        let rest = &url[idx + 8..];
         let id: String = rest
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -57,7 +83,7 @@ fn extract_youtube_video_id(url: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn clean_browser_title(raw_title: &str, url: &str, browser_name: &str) -> (String, String, String) {
-    // Strip leading notification count like "(135) "
+    // Strip leading unread counter like "(135) "
     let mut cleaned = raw_title.trim().to_string();
     if cleaned.starts_with('(') {
         if let Some(close_idx) = cleaned.find(") ") {
@@ -74,6 +100,8 @@ fn clean_browser_title(raw_title: &str, url: &str, browser_name: &str) -> (Strin
         "YouTube"
     } else if url.contains("open.spotify.com") {
         "Spotify Web"
+    } else if url.contains("music.apple.com") {
+        "Apple Music Web"
     } else if url.contains("soundcloud.com") {
         "SoundCloud"
     } else if url.contains("twitch.tv") {
@@ -99,7 +127,7 @@ fn clean_browser_title(raw_title: &str, url: &str, browser_name: &str) -> (Strin
         }
     }
 
-    // If title has "Artist - Song", split neatly
+    // If title looks like "Artist - Track", split neatly
     if let Some((left, right)) = cleaned.split_once(" - ") {
         let l = left.trim();
         let r = right.trim();
@@ -120,41 +148,26 @@ fn clean_browser_title(raw_title: &str, url: &str, browser_name: &str) -> (Strin
 }
 
 #[cfg(target_os = "macos")]
-fn query_native_players() -> Option<MediaState> {
+fn query_spotify() -> Option<MediaState> {
     use std::process::Command;
 
     let script = r#"
-        set sep to "|||"
-        if application "Spotify" is running then
-            tell application "Spotify"
-                set pState to player state as string
-                if pState is "playing" or pState is "paused" then
-                    set tName to name of current track
-                    set tArtist to artist of current track
-                    set tAlbum to album of current track
-                    set tPos to player position
-                    set tDur to (duration of current track) / 1000
-                    set tArt to ""
-                    try
-                        set tArt to artwork url of current track
-                    end try
-                    return "Spotify" & sep & pState & sep & tName & sep & tArtist & sep & tAlbum & sep & tPos & sep & tDur & sep & tArt
-                end if
-            end tell
-        end if
-        if application "Music" is running then
-            tell application "Music"
-                set pState to player state as string
-                if pState is "playing" or pState is "paused" then
-                    set tName to name of current track
-                    set tArtist to artist of current track
-                    set tAlbum to album of current track
-                    set tPos to player position
-                    set tDur to duration of current track
-                    return "Apple Music" & sep & pState & sep & tName & sep & tArtist & sep & tAlbum & sep & tPos & sep & tDur & sep & ""
-                end if
-            end tell
-        end if
+        set sep to character id 31
+        tell application "Spotify"
+            set pState to player state as string
+            if pState is "playing" or pState is "paused" then
+                set tName to name of current track
+                set tArtist to artist of current track
+                set tAlbum to album of current track
+                set tPos to player position
+                set tDur to (duration of current track) / 1000
+                set tArt to ""
+                try
+                    set tArt to artwork url of current track
+                end try
+                return "Spotify" & sep & pState & sep & tName & sep & tArtist & sep & tAlbum & sep & tPos & sep & tDur & sep & tArt
+            end if
+        end tell
         return ""
     "#;
 
@@ -162,18 +175,13 @@ fn query_native_players() -> Option<MediaState> {
     if !output.status.success() {
         return None;
     }
-
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-
-    let parts: Vec<&str> = text.split("|||").collect();
+    let parts: Vec<&str> = text.split('\x1f').collect();
     if parts.len() >= 8 {
         let artwork = parts[7].trim();
         return Some(MediaState {
             active: true,
-            app_name: parts[0].to_string(),
+            app_name: "Spotify".to_string(),
             is_playing: parts[1] == "playing",
             title: parts[2].to_string(),
             artist: parts[3].to_string(),
@@ -191,52 +199,139 @@ fn query_native_players() -> Option<MediaState> {
 }
 
 #[cfg(target_os = "macos")]
-fn query_browser_media() -> Option<MediaState> {
+fn query_apple_music() -> Option<MediaState> {
     use std::process::Command;
 
     let script = r#"
-        set sep to "|||"
-        set chromiumApps to {"Brave Browser", "Google Chrome", "Arc", "Microsoft Edge"}
-        repeat with appName in chromiumApps
-            if application appName is running then
-                try
-                    tell application appName
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                set u to URL of t
-                                if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
-                                    set tTitle to title of t
-                                    set jsState to "playing|||0|||0"
-                                    try
-                                        set jsState to execute t javascript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing|||0|||0';return (m.paused?'paused':'playing')+'|||'+(m.currentTime||0)+'|||'+(isFinite(m.duration)?m.duration:0);})()"
-                                    end try
-                                    return (appName as string) & sep & tTitle & sep & u & sep & jsState
-                                end if
-                            end repeat
-                        end repeat
-                    end tell
-                end try
+        set sep to character id 31
+        tell application "Music"
+            set pState to player state as string
+            if pState is "playing" or pState is "paused" then
+                set tName to name of current track
+                set tArtist to artist of current track
+                set tAlbum to album of current track
+                set tPos to player position
+                set tDur to duration of current track
+                return "Apple Music" & sep & pState & sep & tName & sep & tArtist & sep & tAlbum & sep & tPos & sep & tDur & sep & ""
             end if
-        end repeat
-        if application "Safari" is running then
-            try
-                tell application "Safari"
-                    repeat with w in windows
-                        repeat with t in tabs of w
-                            set u to URL of t
-                            if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
-                                set tTitle to name of t
-                                set jsState to "playing|||0|||0"
-                                try
-                                    set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing|||0|||0';return (m.paused?'paused':'playing')+'|||'+(m.currentTime||0)+'|||'+(isFinite(m.duration)?m.duration:0);})()" in t
-                                end try
-                                return "Safari" & sep & tTitle & sep & u & sep & jsState
-                            end if
-                        end repeat
-                    end repeat
-                end tell
-            end try
-        end if
+        end tell
+        return ""
+    "#;
+
+    let output = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let parts: Vec<&str> = text.split('\x1f').collect();
+    if parts.len() >= 8 {
+        return Some(MediaState {
+            active: true,
+            app_name: "Apple Music".to_string(),
+            is_playing: parts[1] == "playing",
+            title: parts[2].to_string(),
+            artist: parts[3].to_string(),
+            album: parts[4].to_string(),
+            position_sec: parts[5].replace(',', ".").parse().unwrap_or(0.0),
+            duration_sec: parts[6].replace(',', ".").parse().unwrap_or(0.0),
+            artwork_url: None,
+        });
+    }
+    None
+}
+
+/// Queries a single Chromium-based macOS browser using a compile-time literal app name
+/// (AppleScript requires literal app names to resolve Chromium `tabs`/`URL`/`execute` dictionary terms).
+#[cfg(target_os = "macos")]
+fn query_chromium_browser(app_name: &str, short_name: &str) -> Option<MediaState> {
+    use std::process::Command;
+
+    let script = format!(
+        r#"
+        set sep to character id 31
+        tell application "{app}"
+            -- 1. Check active tab of each window first
+            repeat with w in windows
+                try
+                    set t to active tab of w
+                    set u to URL of t
+                    if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                        set tTitle to title of t
+                        set jsState to "playing" & sep & "0" & sep & "0"
+                        try
+                            set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                        end try
+                        return tTitle & sep & u & sep & jsState
+                    end if
+                end try
+            end repeat
+            -- 2. Scan background tabs across windows
+            repeat with w in windows
+                repeat with t in tabs of w
+                    try
+                        set u to URL of t
+                        if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                            set tTitle to title of t
+                            set jsState to "playing" & sep & "0" & sep & "0"
+                            try
+                                set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                            end try
+                            return tTitle & sep & u & sep & jsState
+                        end if
+                    end try
+                end repeat
+            end repeat
+        end tell
+        return ""
+        "#,
+        app = app_name
+    );
+
+    let output = Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    parse_browser_output(&String::from_utf8_lossy(&output.stdout), short_name)
+}
+
+#[cfg(target_os = "macos")]
+fn query_safari() -> Option<MediaState> {
+    use std::process::Command;
+
+    let script = r#"
+        set sep to character id 31
+        tell application "Safari"
+            repeat with w in windows
+                try
+                    set t to current tab of w
+                    set u to URL of t
+                    if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                        set tTitle to name of t
+                        set jsState to "playing" & sep & "0" & sep & "0"
+                        try
+                            set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                        end try
+                        return tTitle & sep & u & sep & jsState
+                    end if
+                end try
+            end repeat
+            repeat with w in windows
+                repeat with t in tabs of w
+                    try
+                        set u to URL of t
+                        if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                            set tTitle to name of t
+                            set jsState to "playing" & sep & "0" & sep & "0"
+                            try
+                                set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                            end try
+                            return tTitle & sep & u & sep & jsState
+                        end if
+                    end try
+                end repeat
+            end repeat
+        end tell
         return ""
     "#;
 
@@ -245,38 +340,36 @@ fn query_browser_media() -> Option<MediaState> {
         return None;
     }
 
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    parse_browser_output(&String::from_utf8_lossy(&output.stdout), "Safari")
+}
+
+#[cfg(target_os = "macos")]
+fn parse_browser_output(raw: &str, short_browser: &str) -> Option<MediaState> {
+    let text = raw.trim();
     if text.is_empty() {
         return None;
     }
-
-    let parts: Vec<&str> = text.split("|||").collect();
-    if parts.len() >= 3 {
-        let raw_browser = parts[0].trim();
-        let short_browser = raw_browser
-            .replace(" Browser", "")
-            .replace("Google ", "")
-            .replace("Microsoft ", "");
-        let raw_title = parts[1].trim();
-        let url = parts[2].trim();
-
-        let is_playing = parts.get(3).map(|s| s.trim() != "paused").unwrap_or(true);
+    let parts: Vec<&str> = text.split('\x1f').collect();
+    if parts.len() >= 2 {
+        let raw_title = parts[0].trim();
+        let url = parts[1].trim();
+        let is_playing = parts.get(2).map(|s| s.trim() != "paused").unwrap_or(true);
         let position_sec = parts
-            .get(4)
+            .get(3)
             .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
             .unwrap_or(0.0);
         let duration_sec = parts
-            .get(5)
+            .get(4)
             .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
             .unwrap_or(0.0);
 
-        let (title, artist, album) = clean_browser_title(raw_title, url, &short_browser);
+        let (title, artist, album) = clean_browser_title(raw_title, url, short_browser);
         let artwork_url = extract_youtube_video_id(url)
             .map(|id| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", id));
 
         return Some(MediaState {
             active: true,
-            app_name: short_browser,
+            app_name: short_browser.to_string(),
             title,
             artist,
             album,
@@ -291,21 +384,88 @@ fn query_browser_media() -> Option<MediaState> {
 
 #[cfg(target_os = "macos")]
 pub fn get_now_playing() -> MediaState {
-    // 1. Prefer actively playing native Spotify / Apple Music
-    let native = query_native_players();
-    if let Some(ref m) = native {
-        if m.is_playing {
-            return m.clone();
+    let procs = running_process_names();
+
+    // 1. Check actively playing native Spotify / Apple Music first
+    let mut paused_native: Option<MediaState> = None;
+
+    if is_app_running(&procs, "/Spotify") {
+        if let Some(m) = query_spotify() {
+            if m.is_playing {
+                return m;
+            }
+            paused_native = Some(m);
         }
     }
 
-    // 2. Check active media tabs in macOS browsers (Brave, Chrome, Arc, Edge, Safari)
-    if let Some(browser_media) = query_browser_media() {
-        return browser_media;
+    if is_app_running(&procs, "/Music") {
+        if let Some(m) = query_apple_music() {
+            if m.is_playing {
+                return m;
+            }
+            if paused_native.is_none() {
+                paused_native = Some(m);
+            }
+        }
     }
 
-    // 3. Fallback to paused native player if open
-    native.unwrap_or_default()
+    // 2. Check running browsers with literal AppleScript targets
+    let chromium_browsers = [
+        ("/Brave Browser", "Brave Browser", "Brave"),
+        ("/Google Chrome", "Google Chrome", "Chrome"),
+        ("/Arc", "Arc", "Arc"),
+        ("/Microsoft Edge", "Microsoft Edge", "Edge"),
+    ];
+
+    for (suffix, app_name, short_name) in chromium_browsers {
+        if is_app_running(&procs, suffix) {
+            if let Some(m) = query_chromium_browser(app_name, short_name) {
+                return m;
+            }
+        }
+    }
+
+    if is_app_running(&procs, "/Safari") {
+        if let Some(m) = query_safari() {
+            return m;
+        }
+    }
+
+    // 3. Fallback to paused native player
+    paused_native.unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn control_chromium_browser(app_name: &str, js_cmd: &str) -> bool {
+    use std::process::Command;
+
+    let script = format!(
+        r#"
+        tell application "{app}"
+            repeat with w in windows
+                repeat with t in tabs of w
+                    try
+                        set u to URL of t
+                        if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                            execute t javascript "{js}"
+                            return "ok"
+                        end if
+                    end try
+                end repeat
+            end repeat
+        end tell
+        return ""
+        "#,
+        app = app_name,
+        js = js_cmd.replace('"', "\\\"")
+    );
+
+    Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok")
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -326,75 +486,79 @@ pub fn control_media(action: &str) -> Result<(), String> {
         _ => "",
     };
 
-    let script = format!(
-        r#"
-        if application "Spotify" is running then
-            tell application "Spotify"
-                if (player state as string) is "playing" then
-                    {native_cmd}
-                    return "ok"
-                end if
-            end tell
-        end if
-        if application "Music" is running then
-            tell application "Music"
-                if (player state as string) is "playing" then
-                    {native_cmd}
-                    return "ok"
-                end if
-            end tell
-        end if
+    let procs = running_process_names();
 
-        set chromiumApps to {{"Brave Browser", "Google Chrome", "Arc", "Microsoft Edge"}}
-        repeat with appName in chromiumApps
-            if application appName is running then
-                try
-                    tell application appName
-                        repeat with w in windows
-                            repeat with t in tabs of w
-                                set u to URL of t
-                                if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
-                                    execute t javascript "{js_escaped}"
-                                    return "ok"
-                                end if
-                            end repeat
-                        end repeat
-                    end tell
-                end try
-            end if
-        end repeat
+    if is_app_running(&procs, "/Spotify") {
+        if let Some(m) = query_spotify() {
+            if m.is_playing {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!("tell application \"Spotify\" to {}", native_cmd))
+                    .output();
+                return Ok(());
+            }
+        }
+    }
 
-        if application "Safari" is running then
-            try
-                tell application "Safari"
-                    repeat with w in windows
-                        repeat with t in tabs of w
+    if is_app_running(&procs, "/Music") {
+        if let Some(m) = query_apple_music() {
+            if m.is_playing {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!("tell application \"Music\" to {}", native_cmd))
+                    .output();
+                return Ok(());
+            }
+        }
+    }
+
+    for (suffix, app_name) in [
+        ("/Brave Browser", "Brave Browser"),
+        ("/Google Chrome", "Google Chrome"),
+        ("/Arc", "Arc"),
+        ("/Microsoft Edge", "Microsoft Edge"),
+    ] {
+        if is_app_running(&procs, suffix) && control_chromium_browser(app_name, js_cmd) {
+            return Ok(());
+        }
+    }
+
+    if is_app_running(&procs, "/Safari") {
+        let script = format!(
+            r#"
+            tell application "Safari"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        try
                             set u to URL of t
-                            if u contains "youtube.com/watch" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
-                                do JavaScript "{js_escaped}" in t
+                            if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                                do JavaScript "{js}" in t
                                 return "ok"
                             end if
-                        end repeat
+                        end try
                     end repeat
-                end tell
-            end try
-        end if
+                end repeat
+            end tell
+            "#,
+            js = js_cmd.replace('"', "\\\"")
+        );
+        let _ = Command::new("osascript").arg("-e").arg(script).output();
+        return Ok(());
+    }
 
-        if application "Spotify" is running then
-            tell application "Spotify" to {native_cmd}
-        else if application "Music" is running then
-            tell application "Music" to {native_cmd}
-        end if
-        "#,
-        native_cmd = native_cmd,
-        js_escaped = js_cmd.replace('"', "\\\"")
-    );
+    // Fallback to paused Spotify / Apple Music
+    if is_app_running(&procs, "/Spotify") {
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(format!("tell application \"Spotify\" to {}", native_cmd))
+            .output();
+    } else if is_app_running(&procs, "/Music") {
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(format!("tell application \"Music\" to {}", native_cmd))
+            .output();
+    }
 
-    Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -423,7 +587,8 @@ pub fn get_now_playing() -> MediaState {
             $tl = $session.GetTimelineProperties()
             $status = if ($pb.PlaybackStatus -eq 4) { "playing" } else { "paused" }
             $app = $session.SourceAppUserModelId
-            Write-Output "$app|||$status|||$($props.Title)|||$($props.Artist)|||$($props.AlbumTitle)|||$($tl.Position.TotalSeconds)|||$($tl.EndTime.TotalSeconds)"
+            $s = [char]31
+            Write-Output "$app$s$status$s$($props.Title)$s$($props.Artist)$s$($props.AlbumTitle)$s$($tl.Position.TotalSeconds)$s$($tl.EndTime.TotalSeconds)"
         }
     "#;
 
@@ -436,7 +601,7 @@ pub fn get_now_playing() -> MediaState {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !text.is_empty() {
-                let parts: Vec<&str> = text.split("|||").collect();
+                let parts: Vec<&str> = text.split('\x1f').collect();
                 if parts.len() >= 7 {
                     return MediaState {
                         active: true,
@@ -505,4 +670,15 @@ pub fn get_now_playing() -> MediaState {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn control_media(_action: &str) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_live_media_detection() {
+        let state = get_now_playing();
+        println!("LIVE_MEDIA_STATE: {:?}", state);
+    }
 }

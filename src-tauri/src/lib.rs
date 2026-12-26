@@ -8,28 +8,62 @@ use system::{SysMonitorState, SystemStats};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
-    DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewWindow,
-    WindowEvent,
+    AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, PhysicalPosition, State,
+    WebviewWindow, WindowEvent,
 };
 
 #[cfg(target_os = "macos")]
-fn apply_macos_fullscreen_overlay(window: &WebviewWindow) {
-    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+use tauri_nspanel::{
+    tauri_panel, CollectionBehavior, ManagerExt, StyleMask, TrackingAreaOptions, WebviewWindowExt,
+};
 
-    if let Ok(ns_win_ptr) = window.ns_window() {
-        unsafe {
-            let ns_win = &*(ns_win_ptr as *const NSWindow);
-            // Float above the macOS menu bar and above full-screen apps (NSPopUpMenuWindowLevel = 101)
-            ns_win.setLevel(101);
-            // Never hide when another app or fullscreen space activates
-            ns_win.setHidesOnDeactivate(false);
-            // Appear on all Spaces AND on top of native macOS Fullscreen Spaces
-            let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle;
-            ns_win.setCollectionBehavior(behavior);
+#[cfg(target_os = "macos")]
+tauri_panel! {
+    panel!(IslandPanel {
+        config: {
+            can_become_key_window: true,
+            is_floating_panel: true
         }
+        with: {
+            tracking_area: {
+                options: TrackingAreaOptions::new()
+                    .active_always()
+                    .mouse_entered_and_exited()
+                    .mouse_moved(),
+                auto_resize: true
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn init_macos_fullscreen_panel(window: &WebviewWindow) {
+    if let Ok(panel) = window.to_panel::<IslandPanel>() {
+        // Float above native macOS Fullscreen Spaces AND the sliding menu bar (NSPopUpMenuWindowLevel = 101)
+        panel.set_level(101);
+        panel.set_floating_panel(true);
+        panel.set_hides_on_deactivate(false);
+        panel.set_works_when_modal(true);
+        panel.set_has_shadow(false);
+        panel.set_opaque(false);
+        panel.set_transparent(true);
+        panel.set_accepts_mouse_moved_events(true);
+
+        // NonactivatingPanel is REQUIRED on macOS so the panel stays above Fullscreen apps
+        // without stealing focus or kicking the user out of the Fullscreen Space
+        let _ = panel.add_style_mask(StyleMask::empty().nonactivating_panel().into());
+
+        // Join all Spaces + accompany native Fullscreen Spaces + stay stationary across Mission Control
+        panel.set_collection_behavior(
+            CollectionBehavior::new()
+                .can_join_all_spaces()
+                .full_screen_auxiliary()
+                .stationary()
+                .ignores_cycle()
+                .into(),
+        );
+
+        panel.order_front_regardless();
     }
 }
 
@@ -71,34 +105,55 @@ fn position_window_top_center(
         let y = mon_pos.y + top_offset;
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
+}
+
+#[tauri::command]
+fn set_island_frame(
+    app: AppHandle,
+    window: WebviewWindow,
+    width: f64,
+    height: f64,
+    flush_top: Option<bool>,
+) {
+    position_window_top_center(&window, width, height, flush_top.unwrap_or(false));
 
     #[cfg(target_os = "macos")]
-    apply_macos_fullscreen_overlay(window);
+    {
+        if let Ok(panel) = app.get_webview_panel("main") {
+            if panel.is_visible() {
+                panel.set_level(101);
+                panel.order_front_regardless();
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 #[tauri::command]
-fn set_island_frame(window: WebviewWindow, width: f64, height: f64, flush_top: Option<bool>) {
-    position_window_top_center(&window, width, height, flush_top.unwrap_or(false));
+async fn get_now_playing() -> MediaState {
+    tauri::async_runtime::spawn_blocking(media::get_now_playing)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-fn get_now_playing() -> MediaState {
-    media::get_now_playing()
+async fn control_media(action: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || media::control_media(&action))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn control_media(action: String) -> Result<(), String> {
-    media::control_media(&action)
+async fn get_system_stats(state: State<'_, SysMonitorState>) -> Result<SystemStats, String> {
+    Ok(system::collect_stats(&state))
 }
 
 #[tauri::command]
-fn get_system_stats(state: State<SysMonitorState>) -> SystemStats {
-    system::collect_stats(&state)
-}
-
-#[tauri::command]
-fn set_system_volume(percent: u8) -> Result<(), String> {
-    system::set_volume(percent)
+async fn set_system_volume(percent: u8) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || system::set_volume(percent))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -113,8 +168,14 @@ fn reveal_shelf_file(path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.plugin(tauri_nspanel::init());
+    }
+
+    builder
         .manage(SysMonitorState::new())
         .invoke_handler(tauri::generate_handler![
             set_island_frame,
@@ -126,14 +187,24 @@ pub fn run() {
             reveal_shelf_file,
         ])
         .setup(|app| {
-            // Hide from macOS Dock so it behaves like a true notch/menu-bar overlay utility
+            // Keep app in Accessory mode (no Dock icon) so it behaves like a native notch utility
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_visible_on_all_workspaces(true);
-                let _ = window.set_always_on_top(true);
                 position_window_top_center(&window, 230.0, 54.0, false);
+
+                #[cfg(target_os = "macos")]
+                {
+                    init_macos_fullscreen_panel(&window);
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = window.set_visible_on_all_workspaces(true);
+                    let _ = window.set_always_on_top(true);
+                    let _ = window.show();
+                }
 
                 // Forward native OS drag-and-drop events to the React Dynamic Island
                 let win_clone = window.clone();
@@ -182,26 +253,45 @@ pub fn run() {
                 .tooltip("RustIsland — Dynamic Island")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "toggle" => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            if let Ok(panel) = app.get_webview_panel("main") {
+                                if panel.is_visible() {
+                                    panel.hide();
+                                } else {
+                                    panel.set_level(101);
+                                    panel.order_front_regardless();
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
                         if let Some(win) = app.get_webview_window("main") {
                             if win.is_visible().unwrap_or(true) {
                                 let _ = win.hide();
                             } else {
                                 let _ = win.show();
-                                #[cfg(target_os = "macos")]
-                                apply_macos_fullscreen_overlay(&win);
                             }
                         }
                     }
                     "autohide" => {
+                        #[cfg(target_os = "macos")]
+                        if let Ok(panel) = app.get_webview_panel("main") {
+                            panel.order_front_regardless();
+                        }
                         if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
                             let _ = win.emit("island-toggle-autohide", ());
                         }
                     }
                     "center" => {
                         if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
                             position_window_top_center(&win, 230.0, 54.0, false);
+                            #[cfg(target_os = "macos")]
+                            if let Ok(panel) = app.get_webview_panel("main") {
+                                panel.set_level(101);
+                                panel.order_front_regardless();
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            let _ = win.show();
                         }
                     }
                     "quit" => {
