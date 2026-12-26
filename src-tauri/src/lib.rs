@@ -4,6 +4,10 @@ mod system;
 
 use media::MediaState;
 use shelf::ShelfFile;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use system::{SysMonitorState, SystemStats};
 use tauri::{
@@ -120,12 +124,15 @@ fn set_island_frame(
 
     #[cfg(target_os = "macos")]
     {
-        if let Ok(panel) = app.get_webview_panel("main") {
-            if panel.is_visible() {
-                panel.set_level(101);
-                panel.order_front_regardless();
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Ok(panel) = app_clone.get_webview_panel("main") {
+                if panel.is_visible() {
+                    panel.set_level(101);
+                    panel.order_front_regardless();
+                }
             }
-        }
+        });
     }
     #[cfg(not(target_os = "macos"))]
     let _ = app;
@@ -192,6 +199,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            // Track panel visibility safely across threads without touching AppKit off main thread
+            let panel_visible = Arc::new(AtomicBool::new(true));
+
             if let Some(window) = app.get_webview_window("main") {
                 position_window_top_center(&window, 230.0, 54.0, false);
 
@@ -211,22 +221,16 @@ pub fn run() {
                 // On macOS, WKWebView suppresses DOM mouseenter events on inactive NonactivatingPanel windows,
                 // so polling NSEvent::mouseLocation via window.cursor_position() enables instant ZERO-CLICK
                 // reveal when hovering the top-center edge (including while Auto-Hidden or in Fullscreen).
+                // IMPORTANT: All AppKit NSPanel calls MUST run on the main thread via run_on_main_thread!
                 let hover_win = window.clone();
                 let hover_app = app.handle().clone();
+                let hover_visible = Arc::clone(&panel_visible);
                 std::thread::spawn(move || {
                     let mut was_hovered = false;
                     loop {
                         std::thread::sleep(Duration::from_millis(60));
 
-                        #[cfg(target_os = "macos")]
-                        let visible = hover_app
-                            .get_webview_panel("main")
-                            .map(|p| p.is_visible())
-                            .unwrap_or(false);
-                        #[cfg(not(target_os = "macos"))]
-                        let visible = hover_win.is_visible().unwrap_or(false);
-
-                        if !visible {
+                        if !hover_visible.load(Ordering::Relaxed) {
                             if was_hovered {
                                 was_hovered = false;
                                 let _ = hover_win.emit("island-hover", false);
@@ -275,10 +279,13 @@ pub fn run() {
                                 was_hovered = inside;
                                 #[cfg(target_os = "macos")]
                                 if inside {
-                                    if let Ok(panel) = hover_app.get_webview_panel("main") {
-                                        panel.set_level(101);
-                                        panel.order_front_regardless();
-                                    }
+                                    let main_app = hover_app.clone();
+                                    let _ = hover_app.run_on_main_thread(move || {
+                                        if let Ok(panel) = main_app.get_webview_panel("main") {
+                                            panel.set_level(101);
+                                            panel.order_front_regardless();
+                                        }
+                                    });
                                 }
                                 let _ = hover_win.emit("island-hover", inside);
                             }
@@ -328,47 +335,68 @@ pub fn run() {
             let quit_i = MenuItem::with_id(app, "quit", "Quit RustIsland", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&toggle_i, &autohide_i, &center_i, &quit_i])?;
 
+            let tray_visible = Arc::clone(&panel_visible);
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("RustIsland — Dynamic Island")
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "toggle" => {
                         #[cfg(target_os = "macos")]
                         {
-                            if let Ok(panel) = app.get_webview_panel("main") {
-                                if panel.is_visible() {
-                                    panel.hide();
-                                } else {
-                                    panel.set_level(101);
-                                    panel.order_front_regardless();
+                            let app_clone = app.clone();
+                            let vis = Arc::clone(&tray_visible);
+                            let _ = app.run_on_main_thread(move || {
+                                if let Ok(panel) = app_clone.get_webview_panel("main") {
+                                    if panel.is_visible() {
+                                        panel.hide();
+                                        vis.store(false, Ordering::Relaxed);
+                                    } else {
+                                        panel.set_level(101);
+                                        panel.order_front_regardless();
+                                        vis.store(true, Ordering::Relaxed);
+                                    }
                                 }
-                            }
+                            });
                         }
                         #[cfg(not(target_os = "macos"))]
                         if let Some(win) = app.get_webview_window("main") {
                             if win.is_visible().unwrap_or(true) {
                                 let _ = win.hide();
+                                tray_visible.store(false, Ordering::Relaxed);
                             } else {
                                 let _ = win.show();
+                                tray_visible.store(true, Ordering::Relaxed);
                             }
                         }
                     }
                     "autohide" => {
+                        tray_visible.store(true, Ordering::Relaxed);
                         #[cfg(target_os = "macos")]
-                        if let Ok(panel) = app.get_webview_panel("main") {
-                            panel.order_front_regardless();
+                        {
+                            let app_clone = app.clone();
+                            let _ = app.run_on_main_thread(move || {
+                                if let Ok(panel) = app_clone.get_webview_panel("main") {
+                                    panel.order_front_regardless();
+                                }
+                            });
                         }
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.emit("island-toggle-autohide", ());
                         }
                     }
                     "center" => {
+                        tray_visible.store(true, Ordering::Relaxed);
                         if let Some(win) = app.get_webview_window("main") {
                             position_window_top_center(&win, 230.0, 54.0, false);
                             #[cfg(target_os = "macos")]
-                            if let Ok(panel) = app.get_webview_panel("main") {
-                                panel.set_level(101);
-                                panel.order_front_regardless();
+                            {
+                                let app_clone = app.clone();
+                                let _ = app.run_on_main_thread(move || {
+                                    if let Ok(panel) = app_clone.get_webview_panel("main") {
+                                        panel.set_level(101);
+                                        panel.order_front_regardless();
+                                    }
+                                });
                             }
                             #[cfg(not(target_os = "macos"))]
                             let _ = win.show();
