@@ -98,6 +98,8 @@ struct RustIslandApp {
     // Shared background telemetry
     shared: Arc<Mutex<SharedWorkerState>>,
     media: MediaState,
+    is_seeking_media: bool,
+    last_seek_sent: Instant,
     stats: SystemStats,
     artwork_tex: Option<TextureHandle>,
     prev_charging: Option<bool>,
@@ -195,6 +197,8 @@ impl RustIslandApp {
 
             shared,
             media: MediaState::default(),
+            is_seeking_media: false,
+            last_seek_sent: now,
             stats: SystemStats::default(),
             artwork_tex: None,
             prev_charging: None,
@@ -246,8 +250,13 @@ impl RustIslandApp {
             && self.media.active
             && merged_media.title == self.media.title
         {
-            // Keep the user's toggled Play/Pause state when browser JS telemetry is unavailable
             merged_media.is_playing = self.media.is_playing;
+        }
+        // Don't overwrite slider position while user is actively scrubbing or within 1.2s of a seek
+        if self.is_seeking_media || Instant::now().duration_since(self.last_seek_sent) < Duration::from_millis(1200) {
+            if merged_media.title == self.media.title && merged_media.duration_sec > 0.0 {
+                merged_media.position_sec = self.media.position_sec;
+            }
         }
         self.media = merged_media;
 
@@ -473,6 +482,15 @@ impl eframe::App for RustIslandApp {
             self.stopwatch_sec += dt as f64;
         }
 
+        // Smoothly interpolate media playback progress between 1.8s polls
+        if self.media.active
+            && self.media.is_playing
+            && self.media.duration_sec > 0.0
+            && !self.is_seeking_media
+        {
+            self.media.position_sec = (self.media.position_sec + dt as f64).min(self.media.duration_sec);
+        }
+
         // Handle Native OS Drag & Drop
         let (hovering_files, dropped_files) = ctx.input(|i| {
             (
@@ -527,7 +545,7 @@ impl eframe::App for RustIslandApp {
         if let Some(leave_due) = self.hover_leave_at {
             if now >= leave_due {
                 self.hover_leave_at = None;
-                if !self.pinned && !self.is_dragging_files {
+                if !self.pinned && !self.is_dragging_files && !self.is_seeking_media {
                     self.expanded = false;
                     self.idle_since = now;
                 }
@@ -1117,36 +1135,102 @@ impl RustIslandApp {
         };
         icons::draw_waveform(painter, wave_rect, time_sec, self.media.is_playing, false, wave_col);
 
-        // Progress Bar
+        // Interactive Progress / Seek Slider (or clear 1-click setup hint if Brave/Chrome JS Apple Events is OFF)
         let prog_y = art_rect.bottom() + 17.0;
-        let prog = if self.media.duration_sec > 0.0 {
-            (self.media.position_sec / self.media.duration_sec).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let rem = (self.media.duration_sec - self.media.position_sec).max(0.0);
-        painter.text(
-            pos2(rect.left(), prog_y),
-            Align2::LEFT_CENTER,
-            format_mmss(self.media.position_sec),
-            FontId::monospace(10.0),
-            Color32::from_white_alpha(120),
-        );
-        painter.text(
-            pos2(rect.right(), prog_y),
-            Align2::RIGHT_CENTER,
-            format!("-{}", format_mmss(rem)),
-            FontId::monospace(10.0),
-            Color32::from_white_alpha(120),
-        );
-        let bar_rect = Rect::from_min_max(pos2(rect.left() + 42.0, prog_y - 2.0), pos2(rect.right() - 46.0, prog_y + 2.0));
-        painter.rect_filled(bar_rect, CornerRadius::same(2), Color32::from_white_alpha(38));
-        if prog > 0.0 {
-            painter.rect_filled(
-                Rect::from_min_size(bar_rect.min, vec2(bar_rect.width() * prog, 4.0)),
-                CornerRadius::same(2),
-                Color32::from_white_alpha(230),
+        if self.media.browser_js_disabled {
+            let hint_rect = Rect::from_min_max(
+                pos2(rect.left(), prog_y - 8.0),
+                pos2(rect.right(), prog_y + 8.0),
             );
+            painter.rect_filled(
+                hint_rect,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(255, 159, 10, 32),
+            );
+            painter.text(
+                hint_rect.center(),
+                Align2::CENTER_CENTER,
+                format!(
+                    "Aktifkan View → Developer → Allow JS from Apple Events di {}",
+                    self.media.app_name
+                ),
+                FontId::proportional(9.5),
+                Color32::from_rgb(255, 185, 64),
+            );
+        } else {
+            let prog = if self.media.duration_sec > 0.0 {
+                (self.media.position_sec / self.media.duration_sec).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let rem = (self.media.duration_sec - self.media.position_sec).max(0.0);
+            painter.text(
+                pos2(rect.left(), prog_y),
+                Align2::LEFT_CENTER,
+                format_mmss(self.media.position_sec),
+                FontId::monospace(10.0),
+                Color32::from_white_alpha(135),
+            );
+            painter.text(
+                pos2(rect.right(), prog_y),
+                Align2::RIGHT_CENTER,
+                format!("-{}", format_mmss(rem)),
+                FontId::monospace(10.0),
+                Color32::from_white_alpha(135),
+            );
+
+            let bar_rect = Rect::from_min_max(
+                pos2(rect.left() + 42.0, prog_y - 2.5),
+                pos2(rect.right() - 46.0, prog_y + 2.5),
+            );
+            let seek_hit = bar_rect.expand2(vec2(4.0, 9.0));
+            let seek_resp = ui.interact(seek_hit, egui::Id::new("media_seek"), Sense::click_and_drag());
+
+            let active_seek = seek_resp.hovered() || seek_resp.dragged();
+            self.is_seeking_media = seek_resp.dragged();
+
+            if self.media.duration_sec > 0.0
+                && (seek_resp.clicked() || seek_resp.dragged())
+                && seek_resp.interact_pointer_pos().is_some()
+            {
+                let px = seek_resp.interact_pointer_pos().unwrap().x;
+                let frac = ((px - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
+                let target_sec = (frac as f64) * self.media.duration_sec;
+                self.media.position_sec = target_sec;
+
+                let now = Instant::now();
+                if seek_resp.clicked()
+                    || seek_resp.drag_stopped()
+                    || now.duration_since(self.last_seek_sent) >= Duration::from_millis(160)
+                {
+                    self.last_seek_sent = now;
+                    std::thread::spawn(move || media::seek_media(target_sec));
+                }
+            } else if seek_resp.drag_stopped() && self.media.duration_sec > 0.0 {
+                let target_sec = self.media.position_sec;
+                self.last_seek_sent = Instant::now();
+                std::thread::spawn(move || media::seek_media(target_sec));
+            }
+
+            let cur_prog = if self.media.duration_sec > 0.0 {
+                (self.media.position_sec / self.media.duration_sec).clamp(0.0, 1.0) as f32
+            } else {
+                prog
+            };
+            let track_h = if active_seek { 6.0 } else { 4.5 };
+            let draw_bar = Rect::from_center_size(bar_rect.center(), vec2(bar_rect.width(), track_h));
+            ui.painter().rect_filled(draw_bar, CornerRadius::same(3), Color32::from_white_alpha(40));
+            if cur_prog > 0.0 {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(draw_bar.min, vec2(draw_bar.width() * cur_prog, track_h)),
+                    CornerRadius::same(3),
+                    Color32::WHITE,
+                );
+            }
+            if active_seek && self.media.duration_sec > 0.0 {
+                let knob_x = draw_bar.left() + draw_bar.width() * cur_prog;
+                ui.painter().circle_filled(pos2(knob_x, draw_bar.center().y), 5.5, Color32::WHITE);
+            }
         }
 
         // Playback Controls: Prev | Play/Pause | Next

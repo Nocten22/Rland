@@ -9,6 +9,7 @@ pub struct MediaState {
     pub album: String,
     pub is_playing: bool,
     pub playback_known: bool,
+    pub browser_js_disabled: bool,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub artwork_url: Option<String>,
@@ -174,6 +175,7 @@ fn query_spotify() -> Option<MediaState> {
             app_name: "Spotify".to_string(),
             is_playing: parts[1] == "playing",
             playback_known: true,
+            browser_js_disabled: false,
             title: parts[2].to_string(),
             artist: parts[3].to_string(),
             album: parts[4].to_string(),
@@ -221,6 +223,7 @@ fn query_apple_music() -> Option<MediaState> {
             app_name: "Apple Music".to_string(),
             is_playing: parts[1] == "playing",
             playback_known: true,
+            browser_js_disabled: false,
             title: parts[2].to_string(),
             artist: parts[3].to_string(),
             album: parts[4].to_string(),
@@ -249,6 +252,10 @@ fn query_chromium_browser(app_name: &str, short_name: &str) -> Option<MediaState
                         set jsState to "unknown" & sep & "0" & sep & "0"
                         try
                             set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                        on error errMsg
+                            if errMsg contains "JavaScript" then
+                                set jsState to "js_disabled" & sep & "0" & sep & "0"
+                            end if
                         end try
                         return tTitle & sep & u & sep & jsState
                     end if
@@ -263,6 +270,10 @@ fn query_chromium_browser(app_name: &str, short_name: &str) -> Option<MediaState
                             set jsState to "unknown" & sep & "0" & sep & "0"
                             try
                                 set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                            on error errMsg
+                                if errMsg contains "JavaScript" then
+                                    set jsState to "js_disabled" & sep & "0" & sep & "0"
+                                end if
                             end try
                             return tTitle & sep & u & sep & jsState
                         end if
@@ -299,6 +310,10 @@ fn query_safari() -> Option<MediaState> {
                         set jsState to "unknown" & sep & "0" & sep & "0"
                         try
                             set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                        on error errMsg
+                            if errMsg contains "JavaScript" then
+                                set jsState to "js_disabled" & sep & "0" & sep & "0"
+                            end if
                         end try
                         return tTitle & sep & u & sep & jsState
                     end if
@@ -313,6 +328,10 @@ fn query_safari() -> Option<MediaState> {
                             set jsState to "unknown" & sep & "0" & sep & "0"
                             try
                                 set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                            on error errMsg
+                                if errMsg contains "JavaScript" then
+                                    set jsState to "js_disabled" & sep & "0" & sep & "0"
+                                end if
                             end try
                             return tTitle & sep & u & sep & jsState
                         end if
@@ -342,6 +361,7 @@ fn parse_browser_output(raw: &str, short_browser: &str) -> Option<MediaState> {
         let raw_title = parts[0].trim();
         let url = parts[1].trim();
         let raw_state = parts.get(2).map(|s| s.trim()).unwrap_or("unknown");
+        let browser_js_disabled = raw_state == "js_disabled";
         let playback_known = raw_state == "playing" || raw_state == "paused";
         let is_playing = raw_state != "paused";
         let position_sec = parts
@@ -365,6 +385,7 @@ fn parse_browser_output(raw: &str, short_browser: &str) -> Option<MediaState> {
             album,
             is_playing,
             playback_known,
+            browser_js_disabled,
             position_sec,
             duration_sec,
             artwork_url,
@@ -427,6 +448,18 @@ fn control_chromium_browser(app_name: &str, js_cmd: &str) -> bool {
     let script = format!(
         r#"
         tell application "{app}"
+            -- 1. Check active tab of each window first (matching query_chromium_browser priority)
+            repeat with w in windows
+                try
+                    set t to active tab of w
+                    set u to URL of t
+                    if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                        execute t javascript "{js}"
+                        return "ok"
+                    end if
+                end try
+            end repeat
+            -- 2. Scan background tabs
             repeat with w in windows
                 repeat with t in tabs of w
                     try
@@ -453,40 +486,46 @@ fn control_chromium_browser(app_name: &str, js_cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Sends native macOS MediaRemote command (Play/Pause, Next, Previous) directly to mediaremoted.
-/// Works across ALL browsers (Brave, Chrome, Safari, Firefox) and media apps with ZERO Accessibility permissions.
 #[cfg(target_os = "macos")]
-fn send_mediaremote_command(action: &str) -> bool {
-    use std::ffi::{c_char, c_int, c_void};
+fn control_safari_browser(js_cmd: &str) -> bool {
+    use std::process::Command;
 
-    const RTLD_LAZY: c_int = 0x1;
-    let cmd_id: u32 = match action {
-        "play_pause" => 2, // kMRTogglePlayPause
-        "next" => 4,       // kMRNextTrack
-        "prev" => 5,       // kMRPreviousTrack
-        _ => return false,
-    };
+    let script = format!(
+        r#"
+        tell application "Safari"
+            repeat with w in windows
+                try
+                    set t to current tab of w
+                    set u to URL of t
+                    if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                        do JavaScript "{js}" in t
+                        return "ok"
+                    end if
+                end try
+            end repeat
+            repeat with w in windows
+                repeat with t in tabs of w
+                    try
+                        set u to URL of t
+                        if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
+                            do JavaScript "{js}" in t
+                            return "ok"
+                        end if
+                    end try
+                end repeat
+            end repeat
+        end tell
+        return ""
+        "#,
+        js = js_cmd.replace('"', "\\\"")
+    );
 
-    unsafe extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-
-    unsafe {
-        let handle = dlopen(
-            c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote".as_ptr(),
-            RTLD_LAZY,
-        );
-        if handle.is_null() {
-            return false;
-        }
-        let sym = dlsym(handle, c"MRMediaRemoteSendCommand".as_ptr());
-        if sym.is_null() {
-            return false;
-        }
-        let func: extern "C" fn(u32, *const c_void) -> u8 = std::mem::transmute(sym);
-        func(cmd_id, std::ptr::null()) != 0
-    }
+    Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok")
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -501,15 +540,14 @@ pub fn control_media(action: &str) {
     };
 
     let js_cmd = match action {
-        "play_pause" => "(function(){var m=document.querySelector('video,audio');if(m){m.paused?m.play():m.pause();}})()",
-        "next" => "(function(){var b=document.querySelector('.ytp-next-button, .next-button, [data-testid=\"control-button-skip-forward\"]');if(b){b.click();}})()",
-        "prev" => "(function(){var b=document.querySelector('.ytp-prev-button, .previous-button, [data-testid=\"control-button-skip-back\"]');if(b){b.click();}else{var m=document.querySelector('video,audio');if(m)m.currentTime=0;}})()",
+        "play_pause" => "(function(){var b=document.querySelector('ytmusic-player-bar #play-pause-button,[data-testid=\"control-button-playpause\"],.playControl');if(b&&b.offsetParent!==null){b.click();return;}var m=document.querySelector('video,audio');if(m){m.paused?m.play():m.pause();}})()",
+        "next" => "(function(){var sels=['.ytp-next-button','ytmusic-player-bar .next-button','[data-testid=\"control-button-skip-forward\"]','.skipControl__next'];for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);if(b&&b.offsetParent!==null&&getComputedStyle(b).display!=='none'){b.click();return;}}})()",
+        "prev" => "(function(){var m=document.querySelector('video,audio');if(m&&m.currentTime>4){m.currentTime=0;return;}var sels=['.ytp-prev-button','ytmusic-player-bar .previous-button','[data-testid=\"control-button-skip-back\"]','.skipControl__previous'];for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);if(b&&b.offsetParent!==null&&getComputedStyle(b).display!=='none'){b.click();return;}}if(history.length>1){history.back();}else if(m){m.currentTime=0;}})()",
         _ => "",
     };
 
     let procs = running_process_names();
 
-    // 1. If Spotify or Apple Music is actively playing, control it directly
     if is_app_running(&procs, "/Spotify") {
         if let Some(m) = query_spotify() {
             if m.is_playing {
@@ -534,7 +572,6 @@ pub fn control_media(action: &str) {
         }
     }
 
-    // 2. Try direct browser JS if user enabled "Allow JavaScript from Apple Events"
     for (suffix, app_name) in [
         ("/Brave Browser", "Brave Browser"),
         ("/Google Chrome", "Google Chrome"),
@@ -546,38 +583,7 @@ pub fn control_media(action: &str) {
         }
     }
 
-    if is_app_running(&procs, "/Safari") {
-        let script = format!(
-            r#"
-            tell application "Safari"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        try
-                            set u to URL of t
-                            if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
-                                do JavaScript "{js}" in t
-                                return "ok"
-                            end if
-                        end try
-                    end repeat
-                end repeat
-            end tell
-            "#,
-            js = js_cmd.replace('"', "\\\"")
-        );
-        let ok = Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok")
-            .unwrap_or(false);
-        if ok {
-            return;
-        }
-    }
-
-    // 3. Universal macOS MediaRemote fallback (works in Brave/Chrome/Safari/Firefox/Spotify/Music without extra permissions!)
-    if send_mediaremote_command(action) {
+    if is_app_running(&procs, "/Safari") && control_safari_browser(js_cmd) {
         return;
     }
 
@@ -590,6 +596,82 @@ pub fn control_media(action: &str) {
         let _ = Command::new("osascript")
             .arg("-e")
             .arg(format!("tell application \"Music\" to {}", native_cmd))
+            .output();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn seek_media(position_sec: f64) {
+    use std::process::Command;
+
+    let pos = position_sec.max(0.0);
+    let js_cmd = format!(
+        "(function(){{var m=document.querySelector('video,audio');if(m&&isFinite(m.duration)){{m.currentTime={:.2};}}}})()",
+        pos
+    );
+
+    let procs = running_process_names();
+
+    if is_app_running(&procs, "/Spotify") {
+        if let Some(m) = query_spotify() {
+            if m.is_playing {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!(
+                        "tell application \"Spotify\" to set player position to {:.2}",
+                        pos
+                    ))
+                    .output();
+                return;
+            }
+        }
+    }
+
+    if is_app_running(&procs, "/Music") {
+        if let Some(m) = query_apple_music() {
+            if m.is_playing {
+                let _ = Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!(
+                        "tell application \"Music\" to set player position to {:.2}",
+                        pos
+                    ))
+                    .output();
+                return;
+            }
+        }
+    }
+
+    for (suffix, app_name) in [
+        ("/Brave Browser", "Brave Browser"),
+        ("/Google Chrome", "Google Chrome"),
+        ("/Arc", "Arc"),
+        ("/Microsoft Edge", "Microsoft Edge"),
+    ] {
+        if is_app_running(&procs, suffix) && control_chromium_browser(app_name, &js_cmd) {
+            return;
+        }
+    }
+
+    if is_app_running(&procs, "/Safari") && control_safari_browser(&js_cmd) {
+        return;
+    }
+
+    if is_app_running(&procs, "/Spotify") {
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "tell application \"Spotify\" to set player position to {:.2}",
+                pos
+            ))
+            .output();
+    } else if is_app_running(&procs, "/Music") {
+        let _ = Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "tell application \"Music\" to set player position to {:.2}",
+                pos
+            ))
             .output();
     }
 }
@@ -640,6 +722,7 @@ pub fn get_now_playing() -> MediaState {
                         app_name: parts[0].to_string(),
                         is_playing: parts[1] == "playing",
                         playback_known: true,
+                        browser_js_disabled: false,
                         title: parts[2].to_string(),
                         artist: parts[3].to_string(),
                         album: parts[4].to_string(),
@@ -693,6 +776,39 @@ pub fn control_media(action: &str) {
         .output();
 }
 
+#[cfg(target_os = "windows")]
+pub fn seek_media(position_sec: f64) {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let ticks = (position_sec.max(0.0) * 10_000_000.0) as i64;
+
+    let ps_script = format!(
+        r#"
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
+        Function Await($WinRtTask, $ResultType) {{
+            $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+            $netTask = $asTask.Invoke($null, @($WinRtTask))
+            $netTask.Wait(-1) | Out-Null
+            $netTask.Result
+        }}
+        [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime] | Out-Null
+        $mgr = Await ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+        $session = $mgr.GetCurrentSession()
+        if ($null -ne $session) {{
+            Await ($session.TryChangePlaybackPositionAsync([int64]{ticks})) ([bool]) | Out-Null
+        }}
+        "#
+    );
+
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn get_now_playing() -> MediaState {
     MediaState::default()
@@ -700,3 +816,6 @@ pub fn get_now_playing() -> MediaState {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn control_media(_action: &str) {}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn seek_media(_position_sec: f64) {}
