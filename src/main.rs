@@ -240,7 +240,16 @@ impl RustIslandApp {
             (st.media.clone(), st.stats.clone(), art)
         };
 
-        self.media = new_media;
+        let mut merged_media = new_media;
+        if merged_media.active
+            && !merged_media.playback_known
+            && self.media.active
+            && merged_media.title == self.media.title
+        {
+            // Keep the user's toggled Play/Pause state when browser JS telemetry is unavailable
+            merged_media.is_playing = self.media.is_playing;
+        }
+        self.media = merged_media;
 
         if let Some(prev_chg) = self.prev_charging {
             if !prev_chg && new_stats.is_charging {

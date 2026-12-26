@@ -8,6 +8,7 @@ pub struct MediaState {
     pub artist: String,
     pub album: String,
     pub is_playing: bool,
+    pub playback_known: bool,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub artwork_url: Option<String>,
@@ -172,6 +173,7 @@ fn query_spotify() -> Option<MediaState> {
             active: true,
             app_name: "Spotify".to_string(),
             is_playing: parts[1] == "playing",
+            playback_known: true,
             title: parts[2].to_string(),
             artist: parts[3].to_string(),
             album: parts[4].to_string(),
@@ -218,6 +220,7 @@ fn query_apple_music() -> Option<MediaState> {
             active: true,
             app_name: "Apple Music".to_string(),
             is_playing: parts[1] == "playing",
+            playback_known: true,
             title: parts[2].to_string(),
             artist: parts[3].to_string(),
             album: parts[4].to_string(),
@@ -243,9 +246,9 @@ fn query_chromium_browser(app_name: &str, short_name: &str) -> Option<MediaState
                     set u to URL of t
                     if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
                         set tTitle to title of t
-                        set jsState to "playing" & sep & "0" & sep & "0"
+                        set jsState to "unknown" & sep & "0" & sep & "0"
                         try
-                            set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                            set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
                         end try
                         return tTitle & sep & u & sep & jsState
                     end if
@@ -257,9 +260,9 @@ fn query_chromium_browser(app_name: &str, short_name: &str) -> Option<MediaState
                         set u to URL of t
                         if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
                             set tTitle to title of t
-                            set jsState to "playing" & sep & "0" & sep & "0"
+                            set jsState to "unknown" & sep & "0" & sep & "0"
                             try
-                                set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
+                                set jsState to execute t javascript "(function(){{var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);}})()"
                             end try
                             return tTitle & sep & u & sep & jsState
                         end if
@@ -293,9 +296,9 @@ fn query_safari() -> Option<MediaState> {
                     set u to URL of t
                     if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
                         set tTitle to name of t
-                        set jsState to "playing" & sep & "0" & sep & "0"
+                        set jsState to "unknown" & sep & "0" & sep & "0"
                         try
-                            set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                            set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
                         end try
                         return tTitle & sep & u & sep & jsState
                     end if
@@ -307,9 +310,9 @@ fn query_safari() -> Option<MediaState> {
                         set u to URL of t
                         if u contains "youtube.com/watch" or u contains "youtube.com/shorts/" or u contains "music.youtube.com" or u contains "open.spotify.com" or u contains "music.apple.com" or u contains "soundcloud.com" or u contains "twitch.tv/" or u contains "netflix.com/watch" then
                             set tTitle to name of t
-                            set jsState to "playing" & sep & "0" & sep & "0"
+                            set jsState to "unknown" & sep & "0" & sep & "0"
                             try
-                                set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'playing\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
+                                set jsState to do JavaScript "(function(){var m=document.querySelector('video,audio');if(!m)return 'unknown\\x1f0\\x1f0';return (m.paused?'paused':'playing')+'\\x1f'+(m.currentTime||0)+'\\x1f'+(isFinite(m.duration)?m.duration:0);})()" in t
                             end try
                             return tTitle & sep & u & sep & jsState
                         end if
@@ -338,7 +341,9 @@ fn parse_browser_output(raw: &str, short_browser: &str) -> Option<MediaState> {
     if parts.len() >= 2 {
         let raw_title = parts[0].trim();
         let url = parts[1].trim();
-        let is_playing = parts.get(2).map(|s| s.trim() != "paused").unwrap_or(true);
+        let raw_state = parts.get(2).map(|s| s.trim()).unwrap_or("unknown");
+        let playback_known = raw_state == "playing" || raw_state == "paused";
+        let is_playing = raw_state != "paused";
         let position_sec = parts
             .get(3)
             .and_then(|s| s.trim().replace(',', ".").parse::<f64>().ok())
@@ -359,6 +364,7 @@ fn parse_browser_output(raw: &str, short_browser: &str) -> Option<MediaState> {
             artist,
             album,
             is_playing,
+            playback_known,
             position_sec,
             duration_sec,
             artwork_url,
@@ -447,6 +453,42 @@ fn control_chromium_browser(app_name: &str, js_cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Sends native macOS MediaRemote command (Play/Pause, Next, Previous) directly to mediaremoted.
+/// Works across ALL browsers (Brave, Chrome, Safari, Firefox) and media apps with ZERO Accessibility permissions.
+#[cfg(target_os = "macos")]
+fn send_mediaremote_command(action: &str) -> bool {
+    use std::ffi::{c_char, c_int, c_void};
+
+    const RTLD_LAZY: c_int = 0x1;
+    let cmd_id: u32 = match action {
+        "play_pause" => 2, // kMRTogglePlayPause
+        "next" => 4,       // kMRNextTrack
+        "prev" => 5,       // kMRPreviousTrack
+        _ => return false,
+    };
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    unsafe {
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote".as_ptr(),
+            RTLD_LAZY,
+        );
+        if handle.is_null() {
+            return false;
+        }
+        let sym = dlsym(handle, c"MRMediaRemoteSendCommand".as_ptr());
+        if sym.is_null() {
+            return false;
+        }
+        let func: extern "C" fn(u32, *const c_void) -> u8 = std::mem::transmute(sym);
+        func(cmd_id, std::ptr::null()) != 0
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn control_media(action: &str) {
     use std::process::Command;
@@ -467,6 +509,7 @@ pub fn control_media(action: &str) {
 
     let procs = running_process_names();
 
+    // 1. If Spotify or Apple Music is actively playing, control it directly
     if is_app_running(&procs, "/Spotify") {
         if let Some(m) = query_spotify() {
             if m.is_playing {
@@ -491,6 +534,7 @@ pub fn control_media(action: &str) {
         }
     }
 
+    // 2. Try direct browser JS if user enabled "Allow JavaScript from Apple Events"
     for (suffix, app_name) in [
         ("/Brave Browser", "Brave Browser"),
         ("/Google Chrome", "Google Chrome"),
@@ -521,7 +565,19 @@ pub fn control_media(action: &str) {
             "#,
             js = js_cmd.replace('"', "\\\"")
         );
-        let _ = Command::new("osascript").arg("-e").arg(script).output();
+        let ok = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok")
+            .unwrap_or(false);
+        if ok {
+            return;
+        }
+    }
+
+    // 3. Universal macOS MediaRemote fallback (works in Brave/Chrome/Safari/Firefox/Spotify/Music without extra permissions!)
+    if send_mediaremote_command(action) {
         return;
     }
 
@@ -583,6 +639,7 @@ pub fn get_now_playing() -> MediaState {
                         active: true,
                         app_name: parts[0].to_string(),
                         is_playing: parts[1] == "playing",
+                        playback_known: true,
                         title: parts[2].to_string(),
                         artist: parts[3].to_string(),
                         album: parts[4].to_string(),
