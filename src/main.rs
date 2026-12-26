@@ -592,8 +592,8 @@ impl eframe::App for RustIslandApp {
             .show(ctx, |ui| {
                 let avail = ui.max_rect();
                 let cur_w = self.w_spring.value.max(40.0);
-                let cur_h = self.h_spring.value.max(5.0);
-                let cur_r = self.r_spring.value.clamp(3.0, cur_h * 0.5);
+                let cur_h = self.h_spring.value.max(6.0);
+                let cur_r = self.r_spring.value.clamp(3.0, (cur_h * 0.5).max(3.0));
                 let sat_t = self.sat_spring.value.clamp(0.0, 1.0);
 
                 let sat_total_w = if sat_t > 0.02 { (36.0 + 8.0) * sat_t } else { 0.0 };
