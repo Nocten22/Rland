@@ -29,7 +29,7 @@ export function MediaView({ media, onControl }: MediaViewProps) {
         </div>
         <p className="text-[13px] font-medium text-white/85">Not Playing</p>
         <p className="text-[11px] text-white/45 mt-0.5">
-          Putar lagu di Spotify atau Apple Music untuk kontrol live
+          Putar lagu di Spotify, Apple Music, atau YouTube di browser
         </p>
       </div>
     );

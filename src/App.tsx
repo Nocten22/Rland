@@ -7,6 +7,8 @@ import {
   BatteryCharging,
   CheckCircle2,
   Disc3,
+  Eye,
+  EyeOff,
   FolderUp,
   Inbox,
   Music2,
@@ -60,6 +62,14 @@ function isTauriRuntime(): boolean {
 export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [pinned, setPinned] = useState(false);
+  const [autoHide, setAutoHide] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("rland_autohide") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [isAutoHidden, setIsAutoHidden] = useState(false);
   const [activeTab, setActiveTab] = useState<IslandTab>("media");
   const [nowClock, setNowClock] = useState("");
 
@@ -81,11 +91,13 @@ export default function App() {
   const [hudAlert, setHudAlert] = useState<HudAlert | null>(null);
   const hudTimeoutRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
+  const autoHideTimerRef = useRef<number | null>(null);
   const prevChargingRef = useRef<boolean | null>(null);
   const prevVolumeRef = useRef<number | null>(null);
   const volChangeSourceRef = useRef<"ui" | "os">("os");
 
   const showHud = useCallback((alert: HudAlert, durationMs = 2300) => {
+    setIsAutoHidden(false);
     setHudAlert(alert);
     if (hudTimeoutRef.current) window.clearTimeout(hudTimeoutRef.current);
     hudTimeoutRef.current = window.setTimeout(() => {
@@ -93,10 +105,45 @@ export default function App() {
     }, durationMs);
   }, []);
 
+  // Persist autoHide setting
+  useEffect(() => {
+    try {
+      localStorage.setItem("rland_autohide", String(autoHide));
+    } catch {
+      // ignore
+    }
+    if (!autoHide) {
+      setIsAutoHidden(false);
+    }
+  }, [autoHide]);
+
+  // Auto-hide countdown when idle
+  useEffect(() => {
+    if (autoHideTimerRef.current) {
+      window.clearTimeout(autoHideTimerRef.current);
+      autoHideTimerRef.current = null;
+    }
+
+    if (autoHide && !expanded && !pinned && !isDraggingOver && !hudAlert) {
+      autoHideTimerRef.current = window.setTimeout(() => {
+        setIsAutoHidden(true);
+      }, 2800);
+    } else {
+      setIsAutoHidden(false);
+    }
+
+    return () => {
+      if (autoHideTimerRef.current) {
+        window.clearTimeout(autoHideTimerRef.current);
+      }
+    };
+  }, [autoHide, expanded, pinned, isDraggingOver, hudAlert]);
+
   const hasActiveTimer =
     timerRunning || stopwatchRunning || (timerRemainingSec > 0 && timerRemainingSec < timerTotalSec);
   const hasActiveMedia = media.active;
-  const showSplitSatellite = !expanded && !hudAlert && hasActiveMedia && hasActiveTimer;
+  const showSplitSatellite =
+    !expanded && !hudAlert && !isAutoHidden && hasActiveMedia && hasActiveTimer;
 
   // Dynamic native OS window sizing so invisible transparent space never blocks clicks underneath
   useEffect(() => {
@@ -104,6 +151,7 @@ export default function App() {
 
     let targetW = 230;
     let targetH = 54;
+    let flushTop = false;
 
     if (expanded || isDraggingOver) {
       targetW = 438;
@@ -111,6 +159,11 @@ export default function App() {
     } else if (hudAlert) {
       targetW = 310;
       targetH = 60;
+    } else if (isAutoHidden) {
+      // Tiny unobtrusive hover hot-zone flush at top-center edge
+      targetW = 160;
+      targetH = 18;
+      flushTop = true;
     } else if (showSplitSatellite) {
       targetW = 294;
       targetH = 54;
@@ -120,14 +173,22 @@ export default function App() {
     }
 
     if (expanded || isDraggingOver || hudAlert) {
-      invoke("set_island_frame", { width: targetW, height: targetH }).catch(() => {});
+      invoke("set_island_frame", { width: targetW, height: targetH, flushTop }).catch(() => {});
     } else {
       const t = window.setTimeout(() => {
-        invoke("set_island_frame", { width: targetW, height: targetH }).catch(() => {});
+        invoke("set_island_frame", { width: targetW, height: targetH, flushTop }).catch(() => {});
       }, 300);
       return () => window.clearTimeout(t);
     }
-  }, [expanded, isDraggingOver, hudAlert, showSplitSatellite, hasActiveMedia, hasActiveTimer]);
+  }, [
+    expanded,
+    isDraggingOver,
+    hudAlert,
+    isAutoHidden,
+    showSplitSatellite,
+    hasActiveMedia,
+    hasActiveTimer,
+  ]);
 
   // Live clock (HH:MM)
   useEffect(() => {
@@ -189,7 +250,7 @@ export default function App() {
 
     pollMedia();
     pollSystem();
-    const mediaId = window.setInterval(pollMedia, 1500);
+    const mediaId = window.setInterval(pollMedia, 1800);
     const sysId = window.setInterval(pollSystem, 2500);
 
     return () => {
@@ -199,7 +260,7 @@ export default function App() {
     };
   }, [showHud]);
 
-  // Listen to native OS drag & drop events from Rust
+  // Listen to native OS drag & drop + tray Auto-Hide toggle from Rust
   useEffect(() => {
     if (!isTauriRuntime()) return;
 
@@ -207,6 +268,7 @@ export default function App() {
       const dragging = event.payload;
       setIsDraggingOver(dragging);
       if (dragging) {
+        setIsAutoHidden(false);
         setActiveTab("shelf");
         setExpanded(true);
       }
@@ -220,15 +282,22 @@ export default function App() {
           const unique = dropped.filter((f) => !existing.has(f.path));
           return [...unique, ...prev];
         });
+        setIsAutoHidden(false);
         setActiveTab("shelf");
         setExpanded(true);
         showHud({ type: "fileAdded", count: dropped.length }, 2000);
       }
     });
 
+    const unlistenAutoHide = listen("island-toggle-autohide", () => {
+      setAutoHide((prev) => !prev);
+      setIsAutoHidden(false);
+    });
+
     return () => {
       unlistenDrag.then((f) => f());
       unlistenDrop.then((f) => f());
+      unlistenAutoHide.then((f) => f());
     };
   }, [showHud]);
 
@@ -263,6 +332,7 @@ export default function App() {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
     }
+    setIsAutoHidden(false);
     setExpanded(true);
   };
 
@@ -283,7 +353,7 @@ export default function App() {
       window.setTimeout(async () => {
         const m = await invoke<MediaState>("get_now_playing");
         setMedia(m);
-      }, 300);
+      }, 350);
     } catch {
       // ignore
     }
@@ -306,15 +376,19 @@ export default function App() {
   };
 
   // Compute pill dimensions for Framer Motion spring morph
-  const pillWidth = expanded || isDraggingOver
-    ? 408
-    : hudAlert
-      ? 268
-      : hasActiveMedia || hasActiveTimer
-        ? 226
-        : 186;
+  const pillWidth =
+    expanded || isDraggingOver
+      ? 408
+      : hudAlert
+        ? 268
+        : isAutoHidden
+          ? 92
+          : hasActiveMedia || hasActiveTimer
+            ? 226
+            : 186;
 
-  const pillHeight = expanded || isDraggingOver ? 184 : hudAlert ? 40 : 36;
+  const pillHeight =
+    expanded || isDraggingOver ? 184 : hudAlert ? 40 : isAutoHidden ? 6 : 36;
   const pillRadius = expanded || isDraggingOver ? 36 : 9999;
 
   const tabs: { id: IslandTab; label: string; icon: typeof Music2; badge?: number }[] = [
@@ -325,9 +399,15 @@ export default function App() {
   ];
 
   return (
-    <div className="w-full h-full flex items-start justify-center pt-[4px] pointer-events-none">
+    <div
+      className={`w-full h-full flex items-start justify-center pointer-events-none ${
+        isAutoHidden ? "pt-0" : "pt-[4px]"
+      }`}
+    >
       <div
-        className="flex items-center gap-2 pointer-events-auto"
+        className={`flex items-center gap-2 pointer-events-auto ${
+          isAutoHidden ? "px-6 pb-3" : ""
+        }`}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
       >
@@ -338,17 +418,30 @@ export default function App() {
             width: pillWidth,
             height: pillHeight,
             borderRadius: pillRadius,
+            opacity: isAutoHidden ? 0.55 : 1,
           }}
           transition={SPRING}
           onClick={() => {
             if (!expanded) {
+              setIsAutoHidden(false);
               setExpanded(true);
             }
           }}
           className="island-pill relative overflow-hidden text-white cursor-default"
         >
           <AnimatePresence mode="wait">
-            {expanded || isDraggingOver ? (
+            {isAutoHidden && !expanded && !hudAlert && !isDraggingOver ? (
+              /* ================= AUTO-HIDDEN EDGE BAR ================= */
+              <motion.div
+                key="autohidden"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                className="w-full h-full flex items-center justify-center"
+              >
+                <span className="w-10 h-[2px] rounded-full bg-white/30" />
+              </motion.div>
+            ) : expanded || isDraggingOver ? (
               /* ================= EXPANDED VIEW ================= */
               <motion.div
                 key="expanded"
@@ -394,19 +487,38 @@ export default function App() {
                     })}
                   </div>
 
-                  {/* Subtle Pin toggle */}
-                  <button
-                    type="button"
-                    onClick={() => setPinned((p) => !p)}
-                    title={pinned ? "Unpin Island" : "Keep Expanded"}
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors ${
-                      pinned
-                        ? "bg-white/20 text-white"
-                        : "text-white/35 hover:text-white/70"
-                    }`}
-                  >
-                    {pinned ? "Pinned" : nowClock}
-                  </button>
+                  {/* Right controls: Auto-Hide Toggle + Pin/Clock */}
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setAutoHide((a) => !a)}
+                      title={autoHide ? "Auto-Hide: Aktif" : "Auto-Hide: Nonaktif"}
+                      className={`p-1 rounded-full transition-colors ${
+                        autoHide
+                          ? "bg-[#0A84FF]/25 text-[#64D2FF]"
+                          : "text-white/35 hover:text-white/75 hover:bg-white/10"
+                      }`}
+                    >
+                      {autoHide ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setPinned((p) => !p)}
+                      title={pinned ? "Unpin Island" : "Keep Expanded"}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors ${
+                        pinned
+                          ? "bg-white/20 text-white"
+                          : "text-white/40 hover:text-white/75"
+                      }`}
+                    >
+                      {pinned ? "Pinned" : nowClock}
+                    </button>
+                  </div>
                 </div>
 
                 {/* Active Feature Content */}

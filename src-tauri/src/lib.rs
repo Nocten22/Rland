@@ -12,7 +12,33 @@ use tauri::{
     WindowEvent,
 };
 
-fn position_window_top_center(window: &WebviewWindow, logical_w: f64, logical_h: f64) {
+#[cfg(target_os = "macos")]
+fn apply_macos_fullscreen_overlay(window: &WebviewWindow) {
+    use objc2_app_kit::{NSWindow, NSWindowCollectionBehavior};
+
+    if let Ok(ns_win_ptr) = window.ns_window() {
+        unsafe {
+            let ns_win = &*(ns_win_ptr as *const NSWindow);
+            // Float above the macOS menu bar and above full-screen apps (NSPopUpMenuWindowLevel = 101)
+            ns_win.setLevel(101);
+            // Never hide when another app or fullscreen space activates
+            ns_win.setHidesOnDeactivate(false);
+            // Appear on all Spaces AND on top of native macOS Fullscreen Spaces
+            let behavior = NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle;
+            ns_win.setCollectionBehavior(behavior);
+        }
+    }
+}
+
+fn position_window_top_center(
+    window: &WebviewWindow,
+    logical_w: f64,
+    logical_h: f64,
+    flush_top: bool,
+) {
     let _ = window.set_size(LogicalSize::new(logical_w, logical_h));
 
     let monitor = window
@@ -29,20 +55,30 @@ fn position_window_top_center(window: &WebviewWindow, logical_w: f64, logical_h:
         let phys_w = (logical_w * scale).round() as i32;
         let x = mon_pos.x + ((mon_size.width as i32 - phys_w) / 2);
 
-        // Pin right at the top notch edge on macOS, or slight 6px margin on Windows
-        #[cfg(target_os = "macos")]
-        let top_offset = (4.0 * scale).round() as i32;
-        #[cfg(not(target_os = "macos"))]
-        let top_offset = (8.0 * scale).round() as i32;
+        let top_offset = if flush_top {
+            0
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                (4.0 * scale).round() as i32
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                (8.0 * scale).round() as i32
+            }
+        };
 
         let y = mon_pos.y + top_offset;
         let _ = window.set_position(PhysicalPosition::new(x, y));
     }
+
+    #[cfg(target_os = "macos")]
+    apply_macos_fullscreen_overlay(window);
 }
 
 #[tauri::command]
-fn set_island_frame(window: WebviewWindow, width: f64, height: f64) {
-    position_window_top_center(&window, width, height);
+fn set_island_frame(window: WebviewWindow, width: f64, height: f64, flush_top: Option<bool>) {
+    position_window_top_center(&window, width, height, flush_top.unwrap_or(false));
 }
 
 #[tauri::command]
@@ -97,7 +133,7 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_visible_on_all_workspaces(true);
                 let _ = window.set_always_on_top(true);
-                position_window_top_center(&window, 230.0, 54.0);
+                position_window_top_center(&window, 230.0, 54.0, false);
 
                 // Forward native OS drag-and-drop events to the React Dynamic Island
                 let win_clone = window.clone();
@@ -127,10 +163,19 @@ pub fn run() {
             }
 
             // Build native Menu Bar / System Tray
-            let toggle_i = MenuItem::with_id(app, "toggle", "Show / Hide Island", true, None::<&str>)?;
-            let center_i = MenuItem::with_id(app, "center", "Recenter on Top", true, None::<&str>)?;
+            let toggle_i =
+                MenuItem::with_id(app, "toggle", "Show / Hide Island", true, None::<&str>)?;
+            let autohide_i = MenuItem::with_id(
+                app,
+                "autohide",
+                "Toggle Auto-Hide When Idle",
+                true,
+                None::<&str>,
+            )?;
+            let center_i =
+                MenuItem::with_id(app, "center", "Recenter on Top", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit RustIsland", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle_i, &center_i, &quit_i])?;
+            let menu = Menu::with_items(app, &[&toggle_i, &autohide_i, &center_i, &quit_i])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
@@ -142,13 +187,21 @@ pub fn run() {
                                 let _ = win.hide();
                             } else {
                                 let _ = win.show();
+                                #[cfg(target_os = "macos")]
+                                apply_macos_fullscreen_overlay(&win);
                             }
+                        }
+                    }
+                    "autohide" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.emit("island-toggle-autohide", ());
                         }
                     }
                     "center" => {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
-                            position_window_top_center(&win, 230.0, 54.0);
+                            position_window_top_center(&win, 230.0, 54.0, false);
                         }
                     }
                     "quit" => {
