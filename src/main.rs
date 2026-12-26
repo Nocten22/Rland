@@ -1135,28 +1135,49 @@ impl RustIslandApp {
         };
         icons::draw_waveform(painter, wave_rect, time_sec, self.media.is_playing, false, wave_col);
 
-        // Interactive Progress / Seek Slider (or clear 1-click setup hint if Brave/Chrome JS Apple Events is OFF)
+        // Interactive Progress / Seek Slider (or clean 1-click Accessibility / Media Keys setup pill)
         let prog_y = art_rect.bottom() + 17.0;
         if self.media.browser_js_disabled {
+            let ax_ok = media::is_accessibility_trusted();
             let hint_rect = Rect::from_min_max(
-                pos2(rect.left(), prog_y - 8.0),
-                pos2(rect.right(), prog_y + 8.0),
+                pos2(rect.left(), prog_y - 9.0),
+                pos2(rect.right(), prog_y + 9.0),
             );
-            painter.rect_filled(
-                hint_rect,
-                CornerRadius::same(8),
-                Color32::from_rgba_unmultiplied(255, 159, 10, 32),
-            );
-            painter.text(
-                hint_rect.center(),
-                Align2::CENTER_CENTER,
-                format!(
-                    "Aktifkan View → Developer → Allow JS from Apple Events di {}",
-                    self.media.app_name
-                ),
-                FontId::proportional(9.5),
-                Color32::from_rgb(255, 185, 64),
-            );
+            if ax_ok {
+                painter.rect_filled(
+                    hint_rect,
+                    CornerRadius::same(9),
+                    Color32::from_white_alpha(12),
+                );
+                painter.text(
+                    hint_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Kontrol Play/Pause/Next/Prev aktif via macOS Media Keys",
+                    FontId::proportional(9.5),
+                    Color32::from_white_alpha(150),
+                );
+            } else {
+                let hint_resp = ui.interact(hint_rect, egui::Id::new("ax_perm_btn"), Sense::click());
+                ui.painter().rect_filled(
+                    hint_rect,
+                    CornerRadius::same(9),
+                    if hint_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(10, 132, 255, 75)
+                    } else {
+                        Color32::from_rgba_unmultiplied(10, 132, 255, 45)
+                    },
+                );
+                ui.painter().text(
+                    hint_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Klik di sini untuk izin Media Keys (Play/Pause/Next/Prev)",
+                    FontId::proportional(9.8),
+                    Color32::from_rgb(120, 200, 255),
+                );
+                if hint_resp.clicked() {
+                    media::request_accessibility_permission();
+                }
+            }
         } else {
             let prog = if self.media.duration_sec > 0.0 {
                 (self.media.position_sec / self.media.duration_sec).clamp(0.0, 1.0) as f32

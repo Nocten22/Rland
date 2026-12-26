@@ -529,6 +529,129 @@ fn control_safari_browser(js_cmd: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
+    static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
+    static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
+    fn CFDictionaryCreate(
+        allocator: *const std::ffi::c_void,
+        keys: *const *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        num_values: isize,
+        key_callbacks: *const std::ffi::c_void,
+        value_callbacks: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventPost(tap: u32, event: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_accessibility_trusted() -> bool {
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_accessibility_permission() -> bool {
+    use std::ffi::c_void;
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let vals = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            vals.as_ptr(),
+            1,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void,
+            &kCFTypeDictionaryValueCallBacks as *const c_void,
+        );
+        let trusted = AXIsProcessTrustedWithOptions(dict);
+        if !dict.is_null() {
+            CFRelease(dict);
+        }
+        trusted
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_accessibility_permission() -> bool {
+    true
+}
+
+/// Posts a native macOS hardware Media Key event (Play/Pause, Next, Previous) via NSEvent + CGEventPost.
+/// Requires standard macOS Accessibility permission (AXIsProcessTrusted) and works across ALL browsers & media apps.
+#[cfg(target_os = "macos")]
+fn post_macos_media_key(action: &str) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2_core_foundation::CGPoint;
+    use std::ffi::c_void;
+
+    if !is_accessibility_trusted() {
+        return false;
+    }
+
+    // NX_KEYTYPE_PLAY = 16, NX_KEYTYPE_NEXT = 17, NX_KEYTYPE_PREVIOUS = 18
+    let key: i32 = match action {
+        "play_pause" => 16,
+        "next" => 17,
+        "prev" => 18,
+        _ => return false,
+    };
+
+    unsafe {
+        let Some(cls) = AnyClass::get(c"NSEvent") else {
+            return false;
+        };
+
+        let mut posted = false;
+        for down in [true, false] {
+            let flags: usize = if down { 0x0a00 } else { 0x0b00 };
+            let data1: isize = ((key << 16) | ((if down { 0x0a } else { 0x0b }) << 8)) as isize;
+            let ev: *mut AnyObject = msg_send![
+                cls,
+                otherEventWithType: 14usize,
+                location: CGPoint::new(0.0, 0.0),
+                modifierFlags: flags,
+                timestamp: 0.0f64,
+                windowNumber: 0isize,
+                context: std::ptr::null::<AnyObject>(),
+                subtype: 8i16,
+                data1: data1,
+                data2: -1isize
+            ];
+            if !ev.is_null() {
+                let cg_ev: *const c_void = msg_send![ev, CGEvent];
+                if !cg_ev.is_null() {
+                    // 0 = kCGHIDEventTap
+                    CGEventPost(0, cg_ev);
+                    posted = true;
+                }
+            }
+        }
+        posted
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub fn control_media(action: &str) {
     use std::process::Command;
 
@@ -572,6 +695,7 @@ pub fn control_media(action: &str) {
         }
     }
 
+    // Try direct browser JS first (works seamlessly if user enabled JS from Apple Events)
     for (suffix, app_name) in [
         ("/Brave Browser", "Brave Browser"),
         ("/Google Chrome", "Google Chrome"),
@@ -584,6 +708,17 @@ pub fn control_media(action: &str) {
     }
 
     if is_app_running(&procs, "/Safari") && control_safari_browser(js_cmd) {
+        return;
+    }
+
+    // Fallback: native macOS Hardware Media Keys (works across ALL browsers including Brave/Chrome/Safari/Firefox!)
+    if post_macos_media_key(action) {
+        return;
+    }
+
+    // If neither browser JS nor Accessibility is enabled yet, prompt macOS Accessibility dialog
+    if !is_accessibility_trusted() {
+        request_accessibility_permission();
         return;
     }
 
