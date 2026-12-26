@@ -1135,7 +1135,7 @@ impl RustIslandApp {
         };
         icons::draw_waveform(painter, wave_rect, time_sec, self.media.is_playing, false, wave_col);
 
-        // Interactive Progress / Seek Slider (or clean 1-click Accessibility / Media Keys setup pill)
+        // Interactive Progress / Seek Slider (or clean in-app setup reminder when browser JS Apple Events is OFF)
         let prog_y = art_rect.bottom() + 17.0;
         if self.media.browser_js_disabled {
             let ax_ok = media::is_accessibility_trusted();
@@ -1143,18 +1143,23 @@ impl RustIslandApp {
                 pos2(rect.left(), prog_y - 9.0),
                 pos2(rect.right(), prog_y + 9.0),
             );
+            let js_menu = if self.media.app_name == "Safari" {
+                "Develop → Allow JS from Apple Events"
+            } else {
+                "View → Developer → Allow JS from Apple Events"
+            };
             if ax_ok {
                 painter.rect_filled(
                     hint_rect,
                     CornerRadius::same(9),
-                    Color32::from_white_alpha(12),
+                    Color32::from_rgba_unmultiplied(255, 159, 10, 26),
                 );
                 painter.text(
                     hint_rect.center(),
                     Align2::CENTER_CENTER,
-                    "Kontrol Play/Pause/Next/Prev aktif via macOS Media Keys",
-                    FontId::proportional(9.5),
-                    Color32::from_white_alpha(150),
+                    format!("Seek slider: centang {} di {}", js_menu, self.media.app_name),
+                    FontId::proportional(9.0),
+                    Color32::from_rgb(255, 190, 80),
                 );
             } else {
                 let hint_resp = ui.interact(hint_rect, egui::Id::new("ax_perm_btn"), Sense::click());
@@ -1162,17 +1167,21 @@ impl RustIslandApp {
                     hint_rect,
                     CornerRadius::same(9),
                     if hint_resp.hovered() {
-                        Color32::from_rgba_unmultiplied(10, 132, 255, 75)
+                        Color32::from_rgba_unmultiplied(10, 132, 255, 78)
                     } else {
-                        Color32::from_rgba_unmultiplied(10, 132, 255, 45)
+                        Color32::from_rgba_unmultiplied(10, 132, 255, 48)
                     },
                 );
                 ui.painter().text(
                     hint_rect.center(),
                     Align2::CENTER_CENTER,
-                    "Klik di sini untuk izin Media Keys (Play/Pause/Next/Prev)",
-                    FontId::proportional(9.8),
-                    Color32::from_rgb(120, 200, 255),
+                    format!(
+                        "Klik: Izin Media Keys  •  Seek: {} ({})",
+                        if self.media.app_name == "Safari" { "Develop → Allow JS" } else { "View → Developer → Allow JS" },
+                        self.media.app_name
+                    ),
+                    FontId::proportional(9.0),
+                    Color32::from_rgb(130, 205, 255),
                 );
                 if hint_resp.clicked() {
                     media::request_accessibility_permission();
