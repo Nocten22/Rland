@@ -4,6 +4,7 @@ mod system;
 
 use media::MediaState;
 use shelf::ShelfFile;
+use std::time::Duration;
 use system::{SysMonitorState, SystemStats};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -205,6 +206,85 @@ pub fn run() {
                     let _ = window.set_always_on_top(true);
                     let _ = window.show();
                 }
+
+                // Native global cursor hover monitor:
+                // On macOS, WKWebView suppresses DOM mouseenter events on inactive NonactivatingPanel windows,
+                // so polling NSEvent::mouseLocation via window.cursor_position() enables instant ZERO-CLICK
+                // reveal when hovering the top-center edge (including while Auto-Hidden or in Fullscreen).
+                let hover_win = window.clone();
+                let hover_app = app.handle().clone();
+                std::thread::spawn(move || {
+                    let mut was_hovered = false;
+                    loop {
+                        std::thread::sleep(Duration::from_millis(60));
+
+                        #[cfg(target_os = "macos")]
+                        let visible = hover_app
+                            .get_webview_panel("main")
+                            .map(|p| p.is_visible())
+                            .unwrap_or(false);
+                        #[cfg(not(target_os = "macos"))]
+                        let visible = hover_win.is_visible().unwrap_or(false);
+
+                        if !visible {
+                            if was_hovered {
+                                was_hovered = false;
+                                let _ = hover_win.emit("island-hover", false);
+                            }
+                            continue;
+                        }
+
+                        if let (Ok(cursor), Ok(pos), Ok(size)) = (
+                            hover_win.cursor_position(),
+                            hover_win.outer_position(),
+                            hover_win.outer_size(),
+                        ) {
+                            let scale = hover_win.scale_factor().unwrap_or(1.0);
+                            let h_logical = size.height as f64 / scale;
+
+                            // Generous zero-click hot-zone when auto-hidden at top edge
+                            let (pad_x, top_y, bottom_y) = if h_logical <= 26.0 {
+                                (
+                                    28.0 * scale,
+                                    (pos.y as f64) - 4.0 * scale,
+                                    (pos.y as f64) + 28.0 * scale,
+                                )
+                            } else if was_hovered {
+                                (
+                                    6.0 * scale,
+                                    (pos.y as f64) - 6.0 * scale,
+                                    (pos.y as f64) + (size.height as f64) + 6.0 * scale,
+                                )
+                            } else {
+                                (
+                                    0.0,
+                                    pos.y as f64,
+                                    (pos.y as f64) + (size.height as f64),
+                                )
+                            };
+
+                            let left_x = (pos.x as f64) - pad_x;
+                            let right_x = (pos.x as f64) + (size.width as f64) + pad_x;
+
+                            let inside = cursor.x >= left_x
+                                && cursor.x <= right_x
+                                && cursor.y >= top_y
+                                && cursor.y <= bottom_y;
+
+                            if inside != was_hovered {
+                                was_hovered = inside;
+                                #[cfg(target_os = "macos")]
+                                if inside {
+                                    if let Ok(panel) = hover_app.get_webview_panel("main") {
+                                        panel.set_level(101);
+                                        panel.order_front_regardless();
+                                    }
+                                }
+                                let _ = hover_win.emit("island-hover", inside);
+                            }
+                        }
+                    }
+                });
 
                 // Forward native OS drag-and-drop events to the React Dynamic Island
                 let win_clone = window.clone();

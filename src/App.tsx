@@ -95,6 +95,16 @@ export default function App() {
   const prevChargingRef = useRef<boolean | null>(null);
   const prevVolumeRef = useRef<number | null>(null);
   const volChangeSourceRef = useRef<"ui" | "os">("os");
+  const pinnedRef = useRef(pinned);
+  const isDraggingRef = useRef(isDraggingOver);
+
+  useEffect(() => {
+    pinnedRef.current = pinned;
+  }, [pinned]);
+
+  useEffect(() => {
+    isDraggingRef.current = isDraggingOver;
+  }, [isDraggingOver]);
 
   const showHud = useCallback((alert: HudAlert, durationMs = 2300) => {
     setIsAutoHidden(false);
@@ -294,10 +304,32 @@ export default function App() {
       setIsAutoHidden(false);
     });
 
+    const unlistenHover = listen<boolean>("island-hover", (event) => {
+      if (event.payload) {
+        if (collapseTimerRef.current) {
+          window.clearTimeout(collapseTimerRef.current);
+          collapseTimerRef.current = null;
+        }
+        setIsAutoHidden(false);
+        setExpanded(true);
+      } else {
+        if (pinnedRef.current || isDraggingRef.current) return;
+        if (collapseTimerRef.current) {
+          window.clearTimeout(collapseTimerRef.current);
+        }
+        collapseTimerRef.current = window.setTimeout(() => {
+          if (!pinnedRef.current && !isDraggingRef.current) {
+            setExpanded(false);
+          }
+        }, 260);
+      }
+    });
+
     return () => {
       unlistenDrag.then((f) => f());
       unlistenDrop.then((f) => f());
       unlistenAutoHide.then((f) => f());
+      unlistenHover.then((f) => f());
     };
   }, [showHud]);
 
