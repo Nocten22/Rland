@@ -1,6 +1,6 @@
 [package]
 name = "rust-island"
-version = "2.0.0"
+version = "2.0.2"
 edition = "2021"
 description = "100% Pure Rust Native Dynamic Island for macOS and Windows"
 
