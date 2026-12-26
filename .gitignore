@@ -1,17 +1,5 @@
-# Dependencies
-node_modules/
-
-# Frontend build output
-dist/
-dist-ssr/
-
-# Rust / Tauri build artifacts
-src-tauri/target/
-
-# Local environment files
-.env
-.env.local
-.env.*.local
+# Rust build artifacts
+/target/
 
 # OS & Editor files
 .DS_Store
