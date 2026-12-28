@@ -29,6 +29,25 @@ Unduh installer/bundle terbaru langsung dari halaman [**GitHub Releases**](https
 | **macOS Apple Silicon (M1–M4)** | `RustIsland-v*-macos-arm64.zip` | Ekstrak lalu pindahkan `RustIsland.app` ke folder **Applications** |
 | **macOS Intel (`x86_64`)** | `RustIsland-v*-macos-x86_64.zip` | Ekstrak lalu pindahkan `RustIsland.app` ke folder **Applications** |
 | **Windows (`x86_64`)** | `RustIsland-v*-windows-x86_64.zip` | Ekstrak lalu jalankan `RustIsland.exe` |
+| **Windows ARM64** | `RustIsland-v*-windows-arm64.zip` | Ekstrak lalu jalankan `RustIsland.exe` pada perangkat ARM64 |
+
+Setiap rilis juga menyertakan `SHA256SUMS.txt`. Setelah mengunduh file ZIP dan checksum ke folder yang sama, verifikasi sebelum mengekstrak:
+
+**macOS / Linux**
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+**Windows PowerShell** (ganti nama file sesuai arsitektur dan versi yang diunduh):
+```powershell
+$file = "RustIsland-v2.0.2-windows-arm64.zip"
+$expected = (Select-String "^([a-fA-F0-9]{64})\s+$([regex]::Escape($file))$" .\SHA256SUMS.txt).Matches[0].Groups[1].Value
+$actual = (Get-FileHash $file -Algorithm SHA256).Hash
+if ($actual -ne $expected) { throw "Checksum tidak cocok: file mungkin rusak atau berubah." }
+"Checksum cocok: $file"
+```
+
+Jika verifikasi gagal, jangan gunakan file tersebut; unduh ulang arsip dan `SHA256SUMS.txt` dari halaman rilis yang sama.
 
 ---
 
@@ -90,6 +109,7 @@ Ditulis **100% Pure Rust** (tanpa Node.js, tanpa Electron, tanpa WebView/WebKit)
 ```text
 Rland/
 ├── Cargo.toml                  # Single Pure Rust crate (eframe/egui, objc2, sysinfo, tray-icon)
+├── build.rs                    # Embed icon.ico sebagai resource executable Windows
 ├── app-icon.png                # Ikon aplikasi Rland (512×512)
 ├── .github/workflows/
 │   └── release.yml             # GitHub Actions auto-build macOS (arm64/x86_64) & Windows
@@ -109,6 +129,34 @@ Rland/
     ├── spring.rs               # Fisika spring teredam, Apple SF Pro font loader & config Auto-Hide
     └── icons.rs                # Ikon vektor kustom bergaya Apple SF + waveform visualizer
 ```
+
+---
+
+## Rilis, Versi, dan Penandatanganan
+
+### Platform yang dibangun
+
+Workflow GitHub Actions membangun empat arsip dari tag rilis:
+
+- macOS Apple Silicon: `aarch64-apple-darwin` (`arm64`)
+- macOS Intel: `x86_64-apple-darwin`
+- Windows ARM64: `aarch64-pc-windows-msvc`
+- Windows x86_64: `x86_64-pc-windows-msvc`
+
+### Membuat rilis (maintainer)
+
+1. Perbarui versi yang sama di `Cargo.toml` (`package.version`), `assets/Info.plist` (`CFBundleShortVersionString` dan `CFBundleVersion`), serta dokumentasi jika diperlukan.
+2. Jalankan `cargo test --all-targets`, lalu commit perubahan.
+3. Buat dan push tag versi yang sama dengan awalan `v`, misalnya `v2.0.3`. Push tag akan membangun semua target, membuat GitHub Release dengan release notes, mengunggah ZIP dan membuat `SHA256SUMS.txt`.
+4. Untuk membangun ulang, jalankan workflow **Release Rland** secara manual dan masukkan tag yang sudah ada. Workflow mengambil kode dari tag tersebut, bukan dari branch aktif.
+
+Workflow memvalidasi kesesuaian tag dengan versi di `Cargo.toml` dan `Info.plist`; rilis akan gagal jika versinya tidak sama.
+
+### Status signing
+
+Saat ini artefak **tidak ditandatangani**: macOS `.app` tidak memakai Developer ID dan tidak dinotarize Apple, dan executable Windows tidak memakai Authenticode. Ini berarti sistem operasi dapat menampilkan peringatan saat pertama kali dijalankan. Workflow belum mengimpor sertifikat atau kredensial signing.
+
+Untuk mengaktifkan signing, maintainer perlu menambahkan proses aman berbasis GitHub Actions secrets: Developer ID Application certificate dan kredensial notarisasi Apple untuk macOS (sign, notarize, staple sebelum ZIP), serta sertifikat/tanda tangan Authenticode untuk Windows. Jangan menyimpan private key atau password sertifikat di repository.
 
 ---
 
